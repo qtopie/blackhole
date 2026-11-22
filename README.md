@@ -5,7 +5,6 @@ Domour Drive is a high-performance, ultra-lightweight standalone NAS core server
 ## Key Features
 
 - **Multi-Protocol File Sharing**: Integrated WebDAV, SMB3 (port 445), and NFSv4 (port 2049) support for native mounting across macOS, Windows, Linux, iOS, and Android.
-- **Embedded `oget` Engine**: Native integration of multi-protocol transfer engines supporting HTTP/HTTPS, FTP, BitTorrent (`.torrent`), Magnet links (`magnet:?xt=...`), and P2P acceleration.
 - **Encrypted Safe Folder (Vault)**: AES-256-GCM authenticated encryption paired with PBKDF2 key derivation for secure, zero-knowledge file vaulting (zero plaintext exposure on disk).
 - **Web Interface**: Automatic, responsive dark-mode HTML directory renderer when accessing via standard web browsers.
 - **System Monitoring**: Real-time disk capacity, total/free space, and usage percentage API.

@@ -1,0 +1,267 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/qtopie/blackhole/internal/config"
+	"github.com/qtopie/blackhole/internal/nfs"
+	"github.com/qtopie/blackhole/internal/server"
+	"github.com/qtopie/blackhole/internal/smb"
+	"github.com/qtopie/blackhole/internal/zeroconf"
+	"github.com/qtopie/cosmos-plugin-sdk/pluginsdk"
+)
+
+type sidecarConfig struct {
+	ShareDir      string `json:"share_dir,omitempty"`
+	PublicDir     string `json:"public_dir,omitempty"`
+	AlbumDir      string `json:"album_dir,omitempty"`
+	BooksDir      string `json:"books_dir,omitempty"`
+	Port          string `json:"port,omitempty"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	EnableSMB     *bool  `json:"enable_smb,omitempty"`
+	SMBPort       string `json:"smb_port,omitempty"`
+	EnableNFS     *bool  `json:"enable_nfs,omitempty"`
+	NFSPort       string `json:"nfs_port,omitempty"`
+	NFSAllowedIPs string `json:"nfs_allowed_ips,omitempty"`
+	EnableMDNS    *bool  `json:"enable_mdns,omitempty"`
+}
+
+type blackholeSidecarPlugin struct {
+	mu         sync.Mutex
+	cfg        *config.Config
+	enableMDNS bool
+	started    bool
+	httpSrv    *server.Server
+	smbSrv     *smb.Server
+	nfsSrv     *nfs.Server
+	zc         *zeroconf.Service
+}
+
+func (p *blackholeSidecarPlugin) Capabilities() []string {
+	return []string{pluginsdk.CapabilityLifecycle}
+}
+
+func (p *blackholeSidecarPlugin) ModuleIDs() []string {
+	return []string{"ext.nas.blackhole"}
+}
+
+func (p *blackholeSidecarPlugin) Name() string {
+	return "Blackhole NAS"
+}
+
+func (p *blackholeSidecarPlugin) Version() string {
+	return "1.0.0"
+}
+
+func (p *blackholeSidecarPlugin) Provision(_ context.Context, _ string, configJSON json.RawMessage) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	cfg := config.LoadConfig()
+	enableMDNS := true
+
+	if len(configJSON) > 0 && string(configJSON) != "null" {
+		var sc sidecarConfig
+		if err := json.Unmarshal(configJSON, &sc); err != nil {
+			return fmt.Errorf("invalid blackhole sidecar config: %w", err)
+		}
+		if sc.ShareDir != "" {
+			cfg.ShareDir = sc.ShareDir
+			if sc.PublicDir == "" {
+				cfg.PublicDir = filepath.Join(sc.ShareDir, "public")
+			}
+			if sc.AlbumDir == "" {
+				cfg.AlbumDir = filepath.Join(sc.ShareDir, "photos")
+			}
+			if sc.BooksDir == "" {
+				cfg.BooksDir = filepath.Join(sc.ShareDir, "books")
+			}
+		}
+		if sc.PublicDir != "" {
+			cfg.PublicDir = sc.PublicDir
+		}
+		if sc.AlbumDir != "" {
+			cfg.AlbumDir = sc.AlbumDir
+		}
+		if sc.BooksDir != "" {
+			cfg.BooksDir = sc.BooksDir
+		}
+		if sc.Port != "" {
+			cfg.Port = sc.Port
+		}
+		if sc.Username != "" {
+			cfg.Username = sc.Username
+		}
+		if sc.Password != "" {
+			cfg.Password = sc.Password
+		}
+		if sc.EnableSMB != nil {
+			cfg.EnableSMB = *sc.EnableSMB
+		}
+		if sc.SMBPort != "" {
+			cfg.SMBPort = sc.SMBPort
+		}
+		if sc.EnableNFS != nil {
+			cfg.EnableNFS = *sc.EnableNFS
+		}
+		if sc.NFSPort != "" {
+			cfg.NFSPort = sc.NFSPort
+		}
+		if sc.NFSAllowedIPs != "" {
+			cfg.NFSAllowedIPs = sc.NFSAllowedIPs
+		}
+		if sc.EnableMDNS != nil {
+			enableMDNS = *sc.EnableMDNS
+		}
+	}
+
+	p.cfg = cfg
+	p.enableMDNS = enableMDNS
+	return nil
+}
+
+func (p *blackholeSidecarPlugin) Start(_ context.Context, _ string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.cfg == nil {
+		p.cfg = config.LoadConfig()
+		p.enableMDNS = true
+	}
+	if p.started {
+		return nil
+	}
+
+	if err := os.MkdirAll(p.cfg.ShareDir, 0755); err != nil {
+		return fmt.Errorf("create share dir %q: %w", p.cfg.ShareDir, err)
+	}
+
+	httpSrv := server.NewServer(p.cfg)
+	go func() {
+		if err := httpSrv.Start(); err != nil {
+			slog.Warn("[Blackhole-Sidecar] HTTP/WebDAV stopped", "err", err)
+		}
+	}()
+	p.httpSrv = httpSrv
+
+	if p.cfg.EnableSMB {
+		smbSrv := smb.NewServer(p.cfg)
+		go func() {
+			if err := smbSrv.Start(); err != nil {
+				slog.Warn("[Blackhole-Sidecar] SMB3 error", "err", err)
+			}
+		}()
+		p.smbSrv = smbSrv
+	}
+
+	if p.cfg.EnableNFS {
+		nfsSrv := nfs.NewServer(p.cfg)
+		go func() {
+			if err := nfsSrv.Start(); err != nil {
+				slog.Warn("[Blackhole-Sidecar] NFSv4 error", "err", err)
+			}
+		}()
+		p.nfsSrv = nfsSrv
+	}
+
+	if p.enableMDNS {
+		zc, err := zeroconf.RegisterServices(p.cfg)
+		if err != nil {
+			slog.Warn("[Blackhole-Sidecar] mDNS registration warning", "err", err)
+		} else {
+			p.zc = zc
+		}
+	}
+
+	p.started = true
+	return nil
+}
+
+func (p *blackholeSidecarPlugin) Stop(ctx context.Context, _ string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.started {
+		return nil
+	}
+
+	stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	if p.zc != nil {
+		p.zc.Shutdown()
+		p.zc = nil
+	}
+	if p.smbSrv != nil {
+		_ = p.smbSrv.Shutdown(stopCtx)
+		p.smbSrv = nil
+	}
+	if p.nfsSrv != nil {
+		_ = p.nfsSrv.Shutdown(stopCtx)
+		p.nfsSrv = nil
+	}
+	if p.httpSrv != nil {
+		_ = p.httpSrv.Shutdown(stopCtx)
+		p.httpSrv = nil
+	}
+	p.started = false
+	return nil
+}
+
+func (p *blackholeSidecarPlugin) Dispatch(_ context.Context, _ string, operation string, _ json.RawMessage) (json.RawMessage, error) {
+	p.mu.Lock()
+	cfg := p.cfg
+	started := p.started
+	p.mu.Unlock()
+
+	if cfg == nil {
+		cfg = config.LoadConfig()
+	}
+
+	switch operation {
+	case "ping":
+		return json.Marshal(map[string]interface{}{
+			"status":  "ok",
+			"plugin":  "ext.nas.blackhole",
+			"version": p.Version(),
+		})
+	case "status", "health":
+		return json.Marshal(map[string]interface{}{
+			"status":     "ok",
+			"started":    started,
+			"share_dir":  cfg.ShareDir,
+			"http_port":  cfg.Port,
+			"enable_smb": cfg.EnableSMB,
+			"enable_nfs": cfg.EnableNFS,
+		})
+	case "get_nas_endpoints":
+		return json.Marshal(map[string]interface{}{
+			"webdav": map[string]interface{}{
+				"enabled": true,
+				"port":    cfg.Port,
+			},
+			"smb": map[string]interface{}{
+				"enabled": cfg.EnableSMB,
+				"port":    cfg.SMBPort,
+			},
+			"nfs": map[string]interface{}{
+				"enabled": cfg.EnableNFS,
+				"port":    cfg.NFSPort,
+			},
+		})
+	default:
+		return nil, fmt.Errorf("unknown operation: %s", operation)
+	}
+}
+
+func main() {
+	pluginsdk.Serve(&blackholeSidecarPlugin{})
+}

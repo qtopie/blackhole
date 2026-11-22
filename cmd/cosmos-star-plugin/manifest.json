@@ -1,0 +1,13 @@
+{
+  "schema_version": "v1",
+  "sdk_version": ">=0.1.0 <0.2.0",
+  "name": "Blackhole NAS",
+  "version": "1.0.0",
+  "src": "blackhole-plugin",
+  "provides": [
+    {
+      "id": "ext.nas.blackhole",
+      "capabilities": ["lifecycle", "storage.nas"]
+    }
+  ]
+}

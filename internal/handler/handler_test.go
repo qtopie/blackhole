@@ -19,7 +19,6 @@ import (
 	"github.com/qtopie/blackhole/internal/album"
 	"github.com/qtopie/blackhole/internal/book"
 	"github.com/qtopie/blackhole/internal/config"
-	"github.com/qtopie/blackhole/internal/downloader"
 	"github.com/qtopie/blackhole/internal/store"
 )
 
@@ -34,11 +33,10 @@ func setupTestRouter(t *testing.T) (*gin.Engine, string, *album.Manager) {
 	cfg.AlbumDir = filepath.Join(tempDir, "photos")
 	cfg.BooksDir = filepath.Join(tempDir, "books")
 
-	dl := downloader.NewManager(tempDir)
 	st := store.NewStore(cfg)
 	al := album.NewManager(cfg.AlbumDir, st)
 	bk := book.NewManager(cfg.BooksDir, st)
-	h := NewHandler(tempDir, dl, al, bk)
+	h := NewHandler(tempDir, al, bk)
 	h.SetConfig(cfg)
 
 	gin.SetMode(gin.TestMode)

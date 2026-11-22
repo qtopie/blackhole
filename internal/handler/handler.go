@@ -17,7 +17,6 @@ import (
 	"github.com/qtopie/blackhole/internal/album"
 	"github.com/qtopie/blackhole/internal/book"
 	"github.com/qtopie/blackhole/internal/config"
-	"github.com/qtopie/blackhole/internal/downloader"
 	"github.com/qtopie/blackhole/internal/store"
 	"github.com/qtopie/blackhole/internal/vault"
 	"github.com/shirou/gopsutil/v3/disk"
@@ -87,7 +86,6 @@ type UpdateAlbumConfigReq struct {
 type Handler struct {
 	shareDir      string
 	cfg           *config.Config
-	downloadMgr   *downloader.Manager
 	webdavHandler *webdav.Handler
 	albumMgr      *album.Manager
 	bookMgr       *book.Manager
@@ -148,12 +146,11 @@ func (h *Handler) GetNASEndpoints(c *gin.Context) {
 	c.JSON(http.StatusOK, h.buildNASEndpoints())
 }
 
-func NewHandler(shareDir string, downloadMgr *downloader.Manager, albumMgr *album.Manager, bookMgr *book.Manager) *Handler {
+func NewHandler(shareDir string, albumMgr *album.Manager, bookMgr *book.Manager) *Handler {
 	return &Handler{
-		shareDir:    shareDir,
-		downloadMgr: downloadMgr,
-		albumMgr:    albumMgr,
-		bookMgr:     bookMgr,
+		shareDir: shareDir,
+		albumMgr: albumMgr,
+		bookMgr:  bookMgr,
 		webdavHandler: &webdav.Handler{
 			Prefix:     "/shared",
 			FileSystem: webdav.Dir(shareDir),

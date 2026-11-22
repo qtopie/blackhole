@@ -12,14 +12,12 @@ import (
 	"github.com/qtopie/blackhole/internal/album"
 	"github.com/qtopie/blackhole/internal/book"
 	"github.com/qtopie/blackhole/internal/config"
-	"github.com/qtopie/blackhole/internal/downloader"
 	"github.com/qtopie/blackhole/internal/handler"
 	"github.com/qtopie/blackhole/internal/store"
 )
 
 type Server struct {
 	cfg        *config.Config
-	download   *downloader.Manager
 	handler    *handler.Handler
 	httpServer *http.Server
 }
@@ -28,11 +26,10 @@ func NewServer(cfg *config.Config) *Server {
 	if cfg.PublicDir != "" {
 		_ = os.MkdirAll(cfg.PublicDir, 0755)
 	}
-	dl := downloader.NewManager(cfg.ShareDir)
 	st := store.NewStore(cfg)
 	al := album.NewManager(cfg.AlbumDir, st)
 	bk := book.NewManager(cfg.BooksDir, st)
-	h := handler.NewHandler(cfg.ShareDir, dl, al, bk)
+	h := handler.NewHandler(cfg.ShareDir, al, bk)
 	h.SetConfig(cfg)
 
 	gin.SetMode(gin.ReleaseMode)
@@ -74,7 +71,7 @@ func NewServer(cfg *config.Config) *Server {
 				c.Next()
 				return
 			}
-			if reqPath == "/api/nas/endpoints" || reqPath == "/api/sysinfo" {
+			if reqPath == "/api/nas/endpoints" {
 				c.Next()
 				return
 			}
@@ -139,7 +136,6 @@ func NewServer(cfg *config.Config) *Server {
 
 	return &Server{
 		cfg:        cfg,
-		download:   dl,
 		handler:    h,
 		httpServer: srv,
 	}
