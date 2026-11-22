@@ -47,6 +47,7 @@ type Header struct {
 
 type Server struct {
 	cfg        *config.Config
+	listeners  []net.Listener
 	listener   net.Listener
 	openFiles  sync.Map
 	queryIndex int
@@ -59,23 +60,42 @@ func NewServer(cfg *config.Config) *Server {
 }
 
 func (s *Server) Start() error {
-	addr := ":" + s.cfg.SMBPort
-	l, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("failed to bind SMB server on port %s: %w", s.cfg.SMBPort, err)
+	ports := []string{s.cfg.SMBPort}
+	if s.cfg.SMBPort != "139" {
+		ports = append(ports, "139")
 	}
-	s.listener = l
-	fmt.Printf("🚀 Native SMB2/SMB3 protocol server listening on port :%s (Share: %s)\n", s.cfg.SMBPort, s.cfg.ShareDir)
 
+	var primaryListener net.Listener
+	for _, port := range ports {
+		addr := ":" + port
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			fmt.Printf("⚠️ SMB listen on port %s: %v\n", port, err)
+			continue
+		}
+		s.listeners = append(s.listeners, l)
+		if primaryListener == nil {
+			primaryListener = l
+		}
+		fmt.Printf("🚀 SMB server listening on port :%s (Share: %s)\n", port, s.cfg.ShareDir)
+		go s.acceptLoop(l)
+	}
+
+	if len(s.listeners) == 0 {
+		return fmt.Errorf("failed to bind SMB server on any port")
+	}
+	s.listener = primaryListener
+
+	// Block until context is canceled or listener closes
+	<-context.Background().Done()
+	return nil
+}
+
+func (s *Server) acceptLoop(l net.Listener) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			select {
-			case <-context.Background().Done():
-				return nil
-			default:
-				return nil
-			}
+			return
 		}
 		go s.handleConnection(conn)
 	}
@@ -115,6 +135,19 @@ func (s *Server) handleConnection(conn net.Conn) {
 		length := int(netbiosHeader[1])<<16 | int(netbiosHeader[2])<<8 | int(netbiosHeader[3])
 		if length == 0 || length > 1024*1024 {
 			return
+		}
+
+		// Handle NetBIOS Session Request (0x81) on TCP port 139
+		if netbiosHeader[0] == 0x81 {
+			sessionReq := make([]byte, length)
+			if _, err := io.ReadFull(conn, sessionReq); err != nil {
+				return
+			}
+			// Positive Session Response: 0x82 0x00 0x00 0x00
+			if _, err := conn.Write([]byte{0x82, 0x00, 0x00, 0x00}); err != nil {
+				return
+			}
+			continue
 		}
 
 		packet := make([]byte, length)
@@ -800,6 +833,9 @@ func (s *Server) sendPacket(conn net.Conn, hdr Header, body []byte) {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
+	for _, l := range s.listeners {
+		_ = l.Close()
+	}
 	if s.listener != nil {
 		return s.listener.Close()
 	}

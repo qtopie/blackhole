@@ -222,7 +222,21 @@ func (s *Server) matchesHostname(query string) bool {
 		return true
 	}
 	for _, h := range s.hostnames {
-		if q == h {
+		hUpper := strings.ToUpper(strings.TrimSpace(h))
+		if q == hUpper {
+			return true
+		}
+		if len(hUpper) > 15 && q == hUpper[:15] {
+			return true
+		}
+		if len(q) > 15 && q[:15] == hUpper {
+			return true
+		}
+	}
+	// Common NAS and Router discovery names in smart home appliances (Xiaomi, Routers, etc.)
+	commonAliases := []string{"XIAOMI", "MIWIFI", "ROUTER", "XIAOMIROUTER", "NAS", "STORAGE", "BLACKHOLE", "WORKGROUP", "SMB"}
+	for _, alias := range commonAliases {
+		if q == alias || strings.HasPrefix(q, alias) || strings.HasPrefix(alias, q) {
 			return true
 		}
 	}
@@ -353,9 +367,13 @@ func getFirstHardwareAddr() []byte {
 func (s *Server) initHostnames() {
 	var list []string
 	if h, err := os.Hostname(); err == nil && h != "" {
-		list = append(list, strings.ToUpper(strings.TrimSpace(h)))
+		hClean := strings.ToUpper(strings.TrimSpace(h))
+		list = append(list, hClean)
+		if len(hClean) > 15 {
+			list = append(list, hClean[:15])
+		}
 	}
-	list = append(list, "SPACEMIT-K1", "MILKV-JUPITER", "DOMOUR-NAS", "BLACKHOLE", "DOMOUR-COPILOT-8758", "WORKGROUP")
+	list = append(list, "SPACEMIT-K1", "MILKV-JUPITER", "DOMOUR-NAS", "BLACKHOLE", "DOMOUR-COPILOT-8758", "DOMOUR-COPILOT-", "MILKV-DUOS", "WORKGROUP", "XIAOMI", "MIWIFI", "ROUTER")
 	s.hostnames = list
 }
 

@@ -333,3 +333,36 @@ func TestSMB1FileWriteWorkflow(t *testing.T) {
 		t.Errorf("expected file content %q, got %q", testData, content)
 	}
 }
+
+func TestSMB1NetBIOSSessionRequest(t *testing.T) {
+	srv, addr := startTestSMBServer(t)
+	defer srv.Shutdown(nil)
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("failed to dial: %v", err)
+	}
+	defer conn.Close()
+
+	// NetBIOS Session Request (0x81, length 68, called + calling name)
+	req := make([]byte, 4+68)
+	req[0] = 0x81
+	req[1] = 0x00
+	req[2] = 0x00
+	req[3] = 68
+
+	_, err = conn.Write(req)
+	if err != nil {
+		t.Fatalf("write session request: %v", err)
+	}
+
+	// Server should respond with Positive Session Response: 0x82 0x00 0x00 0x00
+	resp := make([]byte, 4)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		t.Fatalf("read session response: %v", err)
+	}
+
+	if resp[0] != 0x82 {
+		t.Errorf("expected 0x82 (Positive Session Response), got 0x%02X", resp[0])
+	}
+}
