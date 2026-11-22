@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"unicode/utf16"
 
@@ -219,15 +220,26 @@ func (s *Server) processCommand(state *connState, reqHdr Header, reqBody []byte)
 		body[8] = 0
 		return &respHdr, body
 
+	case 0x0002: // CommandLogoff (MS-SMB2 2.2.8)
+		respHdr.Status = 0x00000000
+		body := make([]byte, 4)
+		binary.LittleEndian.PutUint16(body[0:2], 4) // StructureSize = 4
+		return &respHdr, body
+
 	case CommandTreeConnect:
 		respHdr.Status = 0x00000000
 		respHdr.TreeID = 1
 
 		// Detect IPC$ share (used for NetShareEnumAll / srvsvc named pipe)
+		// SMB2 TREE_CONNECT Request layout (body offsets, per MS-SMB2 2.2.9):
+		// [0:2] StructureSize (9)
+		// [2:4] Flags / Reserved
+		// [4:6] PathOffset
+		// [6:8] PathLength
 		var isIPC bool
-		if len(reqBody) >= 4 {
-			pathOffset := binary.LittleEndian.Uint16(reqBody[2:4])
-			pathLen := binary.LittleEndian.Uint16(reqBody[4:6])
+		if len(reqBody) >= 8 {
+			pathOffset := binary.LittleEndian.Uint16(reqBody[4:6])
+			pathLen := binary.LittleEndian.Uint16(reqBody[6:8])
 			if int(pathOffset) >= 64 {
 				pathStart := int(pathOffset) - 64
 				pathEnd := pathStart + int(pathLen)
@@ -239,7 +251,8 @@ func (s *Server) processCommand(state *connState, reqHdr Header, reqBody []byte)
 						ch := rune(binary.LittleEndian.Uint16(rawPath[i : i+2]))
 						path += string(ch)
 					}
-					if len(path) >= 4 && path[len(path)-4:] == "IPC$" {
+					pathUpper := strings.ToUpper(strings.TrimSpace(path))
+					if strings.HasSuffix(pathUpper, "IPC$") || strings.Contains(pathUpper, "IPC") {
 						isIPC = true
 					}
 				}
@@ -249,17 +262,19 @@ func (s *Server) processCommand(state *connState, reqHdr Header, reqBody []byte)
 		state.nextHandleID++
 		treeID := uint32(state.nextHandleID)
 		respHdr.TreeID = treeID
+
+		body := make([]byte, 16)
+		binary.LittleEndian.PutUint16(body[0:2], 16) // Struct Size
+		// MaximalAccess: 0x001F01FF (FILE_ALL_ACCESS)
+		binary.LittleEndian.PutUint32(body[12:16], 0x001F01FF)
+
 		if isIPC {
 			state.ipcTrees[treeID] = true
-			body := make([]byte, 16)
-			binary.LittleEndian.PutUint16(body[0:2], 16)
 			body[2] = 0x02 // ShareType: PIPE (IPC$)
 			return &respHdr, body
 		}
 
-		body := make([]byte, 16)
-		binary.LittleEndian.PutUint16(body[0:2], 16) // Struct Size
-		body[2] = 0x01                               // ShareType: DISK
+		body[2] = 0x01 // ShareType: DISK
 		return &respHdr, body
 
 	case CommandTreeDisconn:
@@ -278,6 +293,8 @@ func (s *Server) processCommand(state *connState, reqHdr Header, reqBody []byte)
 		respHdr.Status = 0x00000000
 		body := make([]byte, 89)
 		binary.LittleEndian.PutUint16(body[0:2], 89)
+		// CreateAction: 1 = FILE_OPENED (per MS-SMB2 2.2.14)
+		binary.LittleEndian.PutUint32(body[4:8], 1)
 		// File ID Persistent (64:72) & Volatile (72:80)
 		binary.LittleEndian.PutUint64(body[64:72], fileHandleID)
 		binary.LittleEndian.PutUint64(body[72:80], fileHandleID)
@@ -469,7 +486,11 @@ func (s *Server) processCommand(state *connState, reqHdr Header, reqBody []byte)
 					Comment string
 				}
 				shares := []shareEntry{
-					{Name: "share", Type: 0, Comment: ""},
+					{Name: "share", Type: 0, Comment: "Blackhole Share"},
+					{Name: "shared", Type: 0, Comment: "Blackhole Shared"},
+					{Name: "xiaomi", Type: 0, Comment: "Xiaomi Camera Storage"},
+					{Name: "camera", Type: 0, Comment: "Camera Videos"},
+					{Name: "public", Type: 0, Comment: "Public Storage"},
 				}
 				numShares := len(shares)
 
