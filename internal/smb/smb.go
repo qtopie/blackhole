@@ -103,6 +103,7 @@ func newConnState() *connState {
 func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 	state := newConnState()
+	s1State := newSMB1ConnState()
 
 	for {
 		// Read NetBIOS session header (4 bytes: 0x00 + 3-byte length)
@@ -121,12 +122,18 @@ func (s *Server) handleConnection(conn net.Conn) {
 			return
 		}
 
-		if len(packet) < 64 {
+		if len(packet) < 32 {
 			return
 		}
 
+		// Check for SMB1 Magic: 0xFF 'S' 'M' 'B'
+		if packet[0] == 0xFF && packet[1] == 'S' && packet[2] == 'M' && packet[3] == 'B' {
+			s.handleSMB1Packet(conn, s1State, packet)
+			continue
+		}
+
 		// Check Protocol Magic: 0xFE 'S' 'M' 'B'
-		if packet[0] != 0xFE || packet[1] != 'S' || packet[2] != 'M' || packet[3] != 'B' {
+		if len(packet) < 64 || packet[0] != 0xFE || packet[1] != 'S' || packet[2] != 'M' || packet[3] != 'B' {
 			return
 		}
 

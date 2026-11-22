@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/qtopie/blackhole/internal/config"
+	"github.com/qtopie/blackhole/internal/netbios"
 	"github.com/qtopie/blackhole/internal/nfs"
 	"github.com/qtopie/blackhole/internal/server"
 	"github.com/qtopie/blackhole/internal/smb"
@@ -41,6 +42,7 @@ type blackholeSidecarPlugin struct {
 	started    bool
 	httpSrv    *server.Server
 	smbSrv     *smb.Server
+	nbSrv      *netbios.Server
 	nfsSrv     *nfs.Server
 	zc         *zeroconf.Service
 }
@@ -156,10 +158,18 @@ func (p *blackholeSidecarPlugin) Start(_ context.Context, _ string) error {
 		smbSrv := smb.NewServer(p.cfg)
 		go func() {
 			if err := smbSrv.Start(); err != nil {
-				slog.Warn("[Blackhole-Sidecar] SMB3 error", "err", err)
+				slog.Warn("[Blackhole-Sidecar] SMB error", "err", err)
 			}
 		}()
 		p.smbSrv = smbSrv
+
+		nbSrv := netbios.NewServer(p.cfg)
+		go func() {
+			if err := nbSrv.Start(); err != nil {
+				slog.Warn("[Blackhole-Sidecar] NetBIOS warning", "err", err)
+			}
+		}()
+		p.nbSrv = nbSrv
 	}
 
 	if p.cfg.EnableNFS {
@@ -199,6 +209,10 @@ func (p *blackholeSidecarPlugin) Stop(ctx context.Context, _ string) error {
 	if p.zc != nil {
 		p.zc.Shutdown()
 		p.zc = nil
+	}
+	if p.nbSrv != nil {
+		_ = p.nbSrv.Shutdown(stopCtx)
+		p.nbSrv = nil
 	}
 	if p.smbSrv != nil {
 		_ = p.smbSrv.Shutdown(stopCtx)

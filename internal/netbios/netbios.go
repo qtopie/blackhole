@@ -1,0 +1,261 @@
+package netbios
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/qtopie/blackhole/internal/config"
+)
+
+const (
+	DefaultNBPort = 137
+
+	// NetBIOS Header Flags
+	FlagResponse      uint16 = 0x8000
+	FlagAuthoritative uint16 = 0x0400
+	FlagRecursionDes  uint16 = 0x0100
+
+	// NetBIOS Types & Classes
+	TypeNB  uint16 = 0x0020
+	ClassIN uint16 = 0x0001
+)
+
+// Server implements a lightweight NetBIOS Name Service (NBNS) UDP 137 responder.
+type Server struct {
+	cfg       *config.Config
+	conn      *net.UDPConn
+	localIP   net.IP
+	hostnames []string
+	mu        sync.Mutex
+	closed    bool
+}
+
+func NewServer(cfg *config.Config) *Server {
+	return &Server{
+		cfg: cfg,
+	}
+}
+
+// EncodeNetBIOSName encodes a standard 1-15 char name + 1-byte suffix into
+// 32-byte RFC 1001/1002 first-level encoded representation.
+func EncodeNetBIOSName(name string, suffix byte) []byte {
+	raw := make([]byte, 16)
+	copy(raw, strings.ToUpper(name))
+	for i := len(name); i < 15; i++ {
+		raw[i] = ' '
+	}
+	raw[15] = suffix
+
+	encoded := make([]byte, 32)
+	for i := 0; i < 16; i++ {
+		b := raw[i]
+		encoded[i*2] = (b >> 4) + 'A'
+		encoded[i*2+1] = (b & 0x0F) + 'A'
+	}
+	return encoded
+}
+
+// DecodeNetBIOSName decodes a 32-byte RFC 1001/1002 representation into
+// a clean ASCII name and 1-byte suffix.
+func DecodeNetBIOSName(encoded []byte) (string, byte, error) {
+	if len(encoded) < 32 {
+		return "", 0, fmt.Errorf("encoded name too short: %d", len(encoded))
+	}
+	raw := make([]byte, 16)
+	for i := 0; i < 16; i++ {
+		c1 := encoded[i*2]
+		c2 := encoded[i*2+1]
+		if c1 < 'A' || c1 > 'P' || c2 < 'A' || c2 > 'P' {
+			return "", 0, fmt.Errorf("invalid NetBIOS character at index %d", i*2)
+		}
+		raw[i] = ((c1 - 'A') << 4) | (c2 - 'A')
+	}
+	name := strings.TrimRight(string(raw[:15]), " ")
+	return name, raw[15], nil
+}
+
+// Start begins listening for NetBIOS Name Query UDP broadcasts on port 137.
+func (s *Server) Start() error {
+	addr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf(":%d", DefaultNBPort))
+	if err != nil {
+		return fmt.Errorf("resolve NetBIOS addr: %w", err)
+	}
+
+	conn, err := net.ListenUDP("udp4", addr)
+	if err != nil {
+		return fmt.Errorf("bind NetBIOS UDP :%d: %w", DefaultNBPort, err)
+	}
+	s.conn = conn
+
+	// Cache hostnames and preferred outbound LAN IP
+	s.initHostnames()
+	s.initLocalIP()
+
+	slog.Info("📡 NetBIOS Name Service (NBNS) listening", "port", DefaultNBPort, "hostnames", s.hostnames, "ip", s.localIP)
+
+	buf := make([]byte, 1024)
+	for {
+		n, remoteAddr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return nil
+			}
+			slog.Warn("NetBIOS read error", "err", err)
+			continue
+		}
+
+		if resp := s.HandlePacket(buf[:n]); len(resp) > 0 {
+			_, _ = conn.WriteToUDP(resp, remoteAddr)
+		}
+	}
+}
+
+// HandlePacket processes an incoming NetBIOS packet and returns a response if matched.
+func (s *Server) HandlePacket(packet []byte) []byte {
+	// Minimum header (12 bytes) + 1 question (at least 34 bytes for name + 4 bytes for type/class)
+	if len(packet) < 50 {
+		return nil
+	}
+
+	txID := binary.BigEndian.Uint16(packet[0:2])
+	flags := binary.BigEndian.Uint16(packet[2:4])
+	qdCount := binary.BigEndian.Uint16(packet[4:6])
+
+	// Must be a Query (Opcode=0, not response)
+	if (flags&FlagResponse) != 0 || qdCount == 0 {
+		return nil
+	}
+
+	// Read Question Name (offset 12)
+	nameLen := int(packet[12])
+	if nameLen != 32 || len(packet) < 13+32+1+4 {
+		return nil
+	}
+
+	encodedName := packet[13 : 13+32]
+	// byte 45 must be 0 (null terminator)
+	if packet[45] != 0 {
+		return nil
+	}
+
+	qType := binary.BigEndian.Uint16(packet[46:48])
+	qClass := binary.BigEndian.Uint16(packet[48:50])
+	if qType != TypeNB || qClass != ClassIN {
+		return nil
+	}
+
+	name, _, err := DecodeNetBIOSName(encodedName)
+	if err != nil {
+		return nil
+	}
+
+	if !s.matchesHostname(name) {
+		return nil
+	}
+
+	return s.buildResponse(txID, packet[12:46])
+}
+
+func (s *Server) matchesHostname(query string) bool {
+	q := strings.ToUpper(strings.TrimSpace(query))
+	if q == "*" || q == "" {
+		return true
+	}
+	for _, h := range s.hostnames {
+		if q == h {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) buildResponse(txID uint16, rawQuestionName []byte) []byte {
+	ip := s.localIP
+	if ip == nil {
+		ip = net.ParseIP("127.0.0.1")
+	}
+	ipv4 := ip.To4()
+	if ipv4 == nil {
+		ipv4 = net.IPv4(127, 0, 0, 1).To4()
+	}
+
+	// 12 bytes Header + Name (len(rawQuestionName)=34) + 10 bytes RR Header + 6 bytes RDATA
+	resp := make([]byte, 12+len(rawQuestionName)+10+6)
+
+	// Header
+	binary.BigEndian.PutUint16(resp[0:2], txID)
+	// Response + Authoritative + Recursion Desired (0x8500)
+	binary.BigEndian.PutUint16(resp[2:4], FlagResponse|FlagAuthoritative|FlagRecursionDes)
+	binary.BigEndian.PutUint16(resp[4:6], 0) // QDCount = 0
+	binary.BigEndian.PutUint16(resp[6:8], 1) // ANCount = 1
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+
+	// Answer RR
+	copy(resp[12:12+len(rawQuestionName)], rawQuestionName)
+	offset := 12 + len(rawQuestionName)
+
+	binary.BigEndian.PutUint16(resp[offset:offset+2], TypeNB)
+	binary.BigEndian.PutUint16(resp[offset+2:offset+4], ClassIN)
+	binary.BigEndian.PutUint32(resp[offset+4:offset+8], 300) // TTL 300s
+	binary.BigEndian.PutUint16(resp[offset+8:offset+10], 6)  // RDataLen = 6 bytes
+
+	offset += 10
+	binary.BigEndian.PutUint16(resp[offset:offset+2], 0x0000) // Flags: Unique, B-node
+	copy(resp[offset+2:offset+6], ipv4)
+
+	return resp
+}
+
+func (s *Server) initHostnames() {
+	var list []string
+	if h, err := os.Hostname(); err == nil && h != "" {
+		list = append(list, strings.ToUpper(strings.TrimSpace(h)))
+	}
+	list = append(list, "SPACEMIT-K1", "MILKV-JUPITER", "DOMOUR-NAS", "BLACKHOLE", "DOMOUR-COPILOT-8758", "WORKGROUP")
+	s.hostnames = list
+}
+
+func (s *Server) initLocalIP() {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return
+	}
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ip4 := ipnet.IP.To4(); ip4 != nil {
+				// Prefer standard private IPv4
+				if ip4[0] == 192 && ip4[1] == 168 || ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) {
+					s.localIP = ip4
+					return
+				}
+				if s.localIP == nil {
+					s.localIP = ip4
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	conn := s.conn
+	s.mu.Unlock()
+
+	if conn != nil {
+		_ = conn.SetDeadline(time.Now().Add(50 * time.Millisecond))
+		return conn.Close()
+	}
+	return nil
+}

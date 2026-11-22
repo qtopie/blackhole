@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/qtopie/blackhole/internal/config"
+	"github.com/qtopie/blackhole/internal/netbios"
 	"github.com/qtopie/blackhole/internal/nfs"
 	"github.com/qtopie/blackhole/internal/server"
 	"github.com/qtopie/blackhole/internal/smb"
@@ -31,11 +32,19 @@ func main() {
 	}()
 
 	var smbSrv *smb.Server
+	var nbSrv *netbios.Server
 	if cfg.EnableSMB {
 		smbSrv = smb.NewServer(cfg)
 		go func() {
 			if err := smbSrv.Start(); err != nil {
-				log.Printf("SMB3 server error: %v", err)
+				log.Printf("SMB server error: %v", err)
+			}
+		}()
+
+		nbSrv = netbios.NewServer(cfg)
+		go func() {
+			if err := nbSrv.Start(); err != nil {
+				log.Printf("NetBIOS server warning: %v", err)
 			}
 		}()
 	}
@@ -64,6 +73,9 @@ func main() {
 
 	if zc != nil {
 		zc.Shutdown()
+	}
+	if nbSrv != nil {
+		_ = nbSrv.Shutdown(ctx)
 	}
 	if smbSrv != nil {
 		_ = smbSrv.Shutdown(ctx)
