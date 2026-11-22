@@ -23,8 +23,9 @@ const (
 	FlagRecursionDes  uint16 = 0x0100
 
 	// NetBIOS Types & Classes
-	TypeNB  uint16 = 0x0020
-	ClassIN uint16 = 0x0001
+	TypeNB     uint16 = 0x0020
+	TypeNBSTAT uint16 = 0x0021
+	ClassIN    uint16 = 0x0001
 )
 
 // Server implements a lightweight NetBIOS Name Service (NBNS) UDP 137 responder.
@@ -33,6 +34,7 @@ type Server struct {
 	conn      *net.UDPConn
 	localIP   net.IP
 	hostnames []string
+	cancel    context.CancelFunc
 	mu        sync.Mutex
 	closed    bool
 }
@@ -94,6 +96,12 @@ func (s *Server) Start() error {
 	}
 	s.conn = conn
 
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.cancel = cancel
+	s.mu.Unlock()
+	go s.StartAnnouncer(ctx)
+
 	// Cache hostnames and preferred outbound LAN IP
 	s.initHostnames()
 	s.initLocalIP()
@@ -114,7 +122,8 @@ func (s *Server) Start() error {
 			continue
 		}
 
-		if resp := s.HandlePacket(buf[:n]); len(resp) > 0 {
+		targetIP := s.resolveLocalIPFor(remoteAddr.IP)
+		if resp := s.handlePacketWithIP(buf[:n], targetIP); len(resp) > 0 {
 			_, _ = conn.WriteToUDP(resp, remoteAddr)
 		}
 	}
@@ -122,6 +131,10 @@ func (s *Server) Start() error {
 
 // HandlePacket processes an incoming NetBIOS packet and returns a response if matched.
 func (s *Server) HandlePacket(packet []byte) []byte {
+	return s.handlePacketWithIP(packet, s.localIP)
+}
+
+func (s *Server) handlePacketWithIP(packet []byte, targetIP net.IP) []byte {
 	// Minimum header (12 bytes) + 1 question (at least 34 bytes for name + 4 bytes for type/class)
 	if len(packet) < 50 {
 		return nil
@@ -150,7 +163,7 @@ func (s *Server) HandlePacket(packet []byte) []byte {
 
 	qType := binary.BigEndian.Uint16(packet[46:48])
 	qClass := binary.BigEndian.Uint16(packet[48:50])
-	if qType != TypeNB || qClass != ClassIN {
+	if qClass != ClassIN {
 		return nil
 	}
 
@@ -159,11 +172,48 @@ func (s *Server) HandlePacket(packet []byte) []byte {
 		return nil
 	}
 
+	if qType == TypeNBSTAT {
+		if strings.TrimSpace(name) == "*" || s.matchesHostname(name) {
+			return s.buildNodeStatusResponse(txID, packet[12:46])
+		}
+		return nil
+	}
+
+	if qType != TypeNB {
+		return nil
+	}
+
 	if !s.matchesHostname(name) {
 		return nil
 	}
 
-	return s.buildResponse(txID, packet[12:46])
+	return s.buildResponseWithIP(txID, packet[12:46], targetIP)
+}
+
+func (s *Server) resolveLocalIPFor(remote net.IP) net.IP {
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			// Must be UP and not Loopback
+			if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				if ipnet, ok := a.(*net.IPNet); ok {
+					if ip4 := ipnet.IP.To4(); ip4 != nil {
+						if remote != nil && ipnet.Contains(remote) {
+							return ip4
+						}
+					}
+				}
+			}
+		}
+	}
+	return s.localIP
 }
 
 func (s *Server) matchesHostname(query string) bool {
@@ -180,7 +230,13 @@ func (s *Server) matchesHostname(query string) bool {
 }
 
 func (s *Server) buildResponse(txID uint16, rawQuestionName []byte) []byte {
-	ip := s.localIP
+	return s.buildResponseWithIP(txID, rawQuestionName, s.localIP)
+}
+
+func (s *Server) buildResponseWithIP(txID uint16, rawQuestionName []byte, ip net.IP) []byte {
+	if ip == nil {
+		ip = s.localIP
+	}
 	if ip == nil {
 		ip = net.ParseIP("127.0.0.1")
 	}
@@ -217,6 +273,83 @@ func (s *Server) buildResponse(txID uint16, rawQuestionName []byte) []byte {
 	return resp
 }
 
+func (s *Server) buildNodeStatusResponse(txID uint16, rawQuestionName []byte) []byte {
+	hostname := "DOMOUR-NAS"
+	if len(s.hostnames) > 0 {
+		hostname = s.hostnames[0]
+	}
+	if len(hostname) > 15 {
+		hostname = hostname[:15]
+	}
+
+	type nbName struct {
+		name   string
+		suffix byte
+		flags  uint16
+	}
+	names := []nbName{
+		{hostname, 0x00, 0x0400},
+		{hostname, 0x20, 0x0400},
+		{"WORKGROUP", 0x00, 0x8400},
+		{"WORKGROUP", 0x1E, 0x8400},
+	}
+
+	numNames := byte(len(names))
+	statsLen := 46
+	rdLen := 1 + int(numNames)*18 + statsLen
+
+	resp := make([]byte, 12+len(rawQuestionName)+10+rdLen)
+	// Header
+	binary.BigEndian.PutUint16(resp[0:2], txID)
+	binary.BigEndian.PutUint16(resp[2:4], FlagResponse|FlagAuthoritative)
+	binary.BigEndian.PutUint16(resp[4:6], 0) // QDCount
+	binary.BigEndian.PutUint16(resp[6:8], 1) // ANCount
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+
+	// RR Header
+	copy(resp[12:12+len(rawQuestionName)], rawQuestionName)
+	offset := 12 + len(rawQuestionName)
+	binary.BigEndian.PutUint16(resp[offset:offset+2], TypeNBSTAT)
+	binary.BigEndian.PutUint16(resp[offset+2:offset+4], ClassIN)
+	binary.BigEndian.PutUint32(resp[offset+4:offset+8], 0) // TTL 0
+	binary.BigEndian.PutUint16(resp[offset+8:offset+10], uint16(rdLen))
+	offset += 10
+
+	// RDATA
+	resp[offset] = numNames
+	offset++
+
+	for _, n := range names {
+		padded := make([]byte, 15)
+		copy(padded, []byte(strings.ToUpper(n.name)))
+		for i := len(n.name); i < 15; i++ {
+			padded[i] = ' '
+		}
+		copy(resp[offset:offset+15], padded)
+		resp[offset+15] = n.suffix
+		binary.BigEndian.PutUint16(resp[offset+16:offset+18], n.flags)
+		offset += 18
+	}
+
+	// Statistics: 6-byte MAC + 40 zero bytes
+	mac := getFirstHardwareAddr()
+	copy(resp[offset:offset+6], mac)
+	return resp
+}
+
+func getFirstHardwareAddr() []byte {
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			if len(iface.HardwareAddr) == 6 && (iface.Flags&net.FlagLoopback) == 0 {
+				return iface.HardwareAddr
+			}
+		}
+	}
+	return []byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+}
+
 func (s *Server) initHostnames() {
 	var list []string
 	if h, err := os.Hostname(); err == nil && h != "" {
@@ -227,20 +360,40 @@ func (s *Server) initHostnames() {
 }
 
 func (s *Server) initLocalIP() {
-	addrs, err := net.InterfaceAddrs()
+	// Try routing lookup via UDP dial first (works if default route is set)
+	if dummy, err := net.Dial("udp", "114.114.114.114:53"); err == nil {
+		defer dummy.Close()
+		if localAddr, ok := dummy.LocalAddr().(*net.UDPAddr); ok {
+			if ip4 := localAddr.IP.To4(); ip4 != nil && !ip4.IsLoopback() {
+				s.localIP = ip4
+				return
+			}
+		}
+	}
+
+	// Fallback to iterating interfaces that are actively UP
+	ifaces, err := net.Interfaces()
 	if err != nil {
 		return
 	}
-	for _, a := range addrs {
-		if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
-			if ip4 := ipnet.IP.To4(); ip4 != nil {
-				// Prefer standard private IPv4
-				if ip4[0] == 192 && ip4[1] == 168 || ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) {
-					s.localIP = ip4
-					return
-				}
-				if s.localIP == nil {
-					s.localIP = ip4
+	for _, iface := range ifaces {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+				if ip4 := ipnet.IP.To4(); ip4 != nil {
+					if ip4[0] == 192 && ip4[1] == 168 || ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) {
+						s.localIP = ip4
+						return
+					}
+					if s.localIP == nil {
+						s.localIP = ip4
+					}
 				}
 			}
 		}
@@ -251,7 +404,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	conn := s.conn
+	cancel := s.cancel
 	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 
 	if conn != nil {
 		_ = conn.SetDeadline(time.Now().Add(50 * time.Millisecond))
