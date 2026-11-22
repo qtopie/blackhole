@@ -79,7 +79,7 @@ func DecodeNetBIOSName(encoded []byte) (string, byte, error) {
 		}
 		raw[i] = ((c1 - 'A') << 4) | (c2 - 'A')
 	}
-	name := strings.TrimRight(string(raw[:15]), " ")
+	name := strings.TrimRight(string(raw[:15]), " \x00")
 	return name, raw[15], nil
 }
 
@@ -172,8 +172,11 @@ func (s *Server) handlePacketWithIP(packet []byte, targetIP net.IP) []byte {
 		return nil
 	}
 
+	slog.Info("🔍 NetBIOS Query", "name", name, "type", fmt.Sprintf("0x%04X", qType), "targetIP", targetIP)
+
 	if qType == TypeNBSTAT {
-		if strings.TrimSpace(name) == "*" || s.matchesHostname(name) {
+		qClean := strings.Trim(name, " \x00\t\r\n")
+		if qClean == "*" || strings.HasPrefix(qClean, "*") || s.matchesHostname(name) {
 			return s.buildNodeStatusResponse(txID, packet[12:46])
 		}
 		return nil
@@ -184,9 +187,11 @@ func (s *Server) handlePacketWithIP(packet []byte, targetIP net.IP) []byte {
 	}
 
 	if !s.matchesHostname(name) {
+		slog.Debug("NetBIOS name not matched", "name", name)
 		return nil
 	}
 
+	slog.Info("✅ NetBIOS Responding", "name", name, "ip", targetIP)
 	return s.buildResponseWithIP(txID, packet[12:46], targetIP)
 }
 
@@ -217,8 +222,8 @@ func (s *Server) resolveLocalIPFor(remote net.IP) net.IP {
 }
 
 func (s *Server) matchesHostname(query string) bool {
-	q := strings.ToUpper(strings.TrimSpace(query))
-	if q == "*" || q == "" {
+	q := strings.ToUpper(strings.Trim(query, " \x00\t\r\n"))
+	if q == "*" || q == "" || strings.HasPrefix(q, "*") {
 		return true
 	}
 	for _, h := range s.hostnames {

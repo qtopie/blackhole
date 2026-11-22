@@ -176,3 +176,40 @@ func TestHostAnnouncementPacket(t *testing.T) {
 		t.Errorf("announcement does not contain server name")
 	}
 }
+
+func TestXiaomiCameraWildcardQuery(t *testing.T) {
+	srv := NewServer(nil)
+	srv.localIP = net.ParseIP("192.168.31.253").To4()
+	srv.hostnames = []string{"DOMOUR-COPILOT-8758", "DOMOUR-NAS"}
+
+	// Actual Xiaomi camera query captured from wire:
+	// CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA (wildcard * followed by 15 null bytes)
+	encodedWildcard := []byte("CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	txID := uint16(0xE727)
+
+	query := make([]byte, 12+1+32+1+4)
+	binary.BigEndian.PutUint16(query[0:2], txID)
+	binary.BigEndian.PutUint16(query[2:4], 0x0000)
+	binary.BigEndian.PutUint16(query[4:6], 1)
+
+	query[12] = 32
+	copy(query[13:13+32], encodedWildcard)
+	query[45] = 0x00
+	binary.BigEndian.PutUint16(query[46:48], TypeNB)
+	binary.BigEndian.PutUint16(query[48:50], ClassIN)
+
+	resp := srv.HandlePacket(query)
+	if len(resp) == 0 {
+		t.Fatalf("expected response for Xiaomi camera null-padded wildcard query, got nil")
+	}
+
+	respTxID := binary.BigEndian.Uint16(resp[0:2])
+	if respTxID != txID {
+		t.Errorf("expected TxID 0x%04X, got 0x%04X", txID, respTxID)
+	}
+
+	respIP := resp[len(resp)-4:]
+	if !bytes.Equal(respIP, []byte{192, 168, 31, 253}) {
+		t.Errorf("expected IP 192.168.31.253, got %v", respIP)
+	}
+}
