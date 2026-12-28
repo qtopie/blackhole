@@ -35,6 +35,7 @@ func NewServer(cfg *config.Config) *Server {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
+	r.Use(privacyClearanceMiddleware())
 
 	basicAuth := gin.BasicAuth(gin.Accounts{
 		cfg.Username: cfg.Password,
