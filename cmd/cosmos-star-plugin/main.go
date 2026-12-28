@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,15 +39,65 @@ type sidecarConfig struct {
 }
 
 type blackholeSidecarPlugin struct {
-	mu         sync.Mutex
-	cfg        *config.Config
-	enableMDNS bool
-	started    bool
-	httpSrv    *server.Server
-	smbSrv     *smb.Server
-	nbSrv      *netbios.Server
-	nfsSrv     *nfs.Server
-	zc         *zeroconf.Service
+	mu            sync.Mutex
+	cfg           *config.Config
+	enableMDNS    bool
+	started       bool
+	httpSrv       *server.Server
+	smbSrv        *smb.Server
+	nbSrv         *netbios.Server
+	nfsSrv        *nfs.Server
+	zc            *zeroconf.Service
+	secretFetcher func(ctx context.Context, key string) (string, bool)
+}
+
+func defaultFetchDaprSecret(ctx context.Context, daprHost, daprPort, key string) (string, bool) {
+	host := strings.TrimSpace(daprHost)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := strings.TrimSpace(daprPort)
+	if port == "" {
+		port = "3500"
+	}
+	reqURL := fmt.Sprintf("http://%s:%s/v1.0/secrets/cosmos-secrets/%s", host, port, url.PathEscape(key))
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return "", false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	var payload map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", false
+	}
+	if v := strings.TrimSpace(payload[key]); v != "" {
+		return v, true
+	}
+	return "", false
+}
+
+func (p *blackholeSidecarPlugin) fetchSecret(ctx context.Context, cfg *config.Config, keys ...string) (string, bool) {
+	fn := p.secretFetcher
+	if fn == nil {
+		fn = func(c context.Context, k string) (string, bool) {
+			return defaultFetchDaprSecret(c, cfg.DaprHost, cfg.DaprPort, k)
+		}
+	}
+	for _, k := range keys {
+		if v, ok := fn(ctx, k); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v), true
+		}
+	}
+	return "", false
 }
 
 func (p *blackholeSidecarPlugin) Capabilities() []string {
@@ -52,7 +105,7 @@ func (p *blackholeSidecarPlugin) Capabilities() []string {
 }
 
 func (p *blackholeSidecarPlugin) ModuleIDs() []string {
-	return []string{"ext.nas.blackhole"}
+	return []string{"rw.qtopie.cosmos.blackhole"}
 }
 
 func (p *blackholeSidecarPlugin) Name() string {
@@ -63,12 +116,13 @@ func (p *blackholeSidecarPlugin) Version() string {
 	return "1.0.0"
 }
 
-func (p *blackholeSidecarPlugin) Provision(_ context.Context, _ string, configJSON json.RawMessage) error {
+func (p *blackholeSidecarPlugin) Provision(ctx context.Context, _ string, configJSON json.RawMessage) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	cfg := config.LoadConfig()
 	enableMDNS := true
+	var explicitUser, explicitPass bool
 
 	if len(configJSON) > 0 && string(configJSON) != "null" {
 		var sc sidecarConfig
@@ -101,9 +155,11 @@ func (p *blackholeSidecarPlugin) Provision(_ context.Context, _ string, configJS
 		}
 		if sc.Username != "" {
 			cfg.Username = sc.Username
+			explicitUser = true
 		}
 		if sc.Password != "" {
 			cfg.Password = sc.Password
+			explicitPass = true
 		}
 		if sc.EnableSMB != nil {
 			cfg.EnableSMB = *sc.EnableSMB
@@ -122,6 +178,17 @@ func (p *blackholeSidecarPlugin) Provision(_ context.Context, _ string, configJS
 		}
 		if sc.EnableMDNS != nil {
 			enableMDNS = *sc.EnableMDNS
+		}
+	}
+
+	if !explicitUser {
+		if u, ok := p.fetchSecret(ctx, cfg, "c:blackhole_user", "blackhole_user"); ok {
+			cfg.Username = u
+		}
+	}
+	if !explicitPass {
+		if pw, ok := p.fetchSecret(ctx, cfg, "c:blackhole_password", "blackhole_password"); ok {
+			cfg.Password = pw
 		}
 	}
 
@@ -244,7 +311,7 @@ func (p *blackholeSidecarPlugin) Dispatch(_ context.Context, _ string, operation
 	case "ping":
 		return json.Marshal(map[string]interface{}{
 			"status":  "ok",
-			"plugin":  "ext.nas.blackhole",
+			"plugin":  "rw.qtopie.cosmos.blackhole",
 			"version": p.Version(),
 		})
 	case "status", "health":

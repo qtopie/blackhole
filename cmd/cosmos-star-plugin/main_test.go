@@ -25,7 +25,7 @@ func TestBlackholeSidecarLifecycle(t *testing.T) {
 	if caps := p.Capabilities(); len(caps) != 1 || caps[0] != "lifecycle" {
 		t.Fatalf("unexpected capabilities: %v", caps)
 	}
-	if ids := p.ModuleIDs(); len(ids) != 1 || ids[0] != "ext.nas.blackhole" {
+	if ids := p.ModuleIDs(); len(ids) != 1 || ids[0] != "rw.qtopie.cosmos.blackhole" {
 		t.Fatalf("unexpected module IDs: %v", ids)
 	}
 
@@ -38,19 +38,19 @@ func TestBlackholeSidecarLifecycle(t *testing.T) {
 		"enable_mdns": false,
 	})
 
-	if err := p.Provision(ctx, "ext.nas.blackhole", cfgJSON); err != nil {
+	if err := p.Provision(ctx, "rw.qtopie.cosmos.blackhole", cfgJSON); err != nil {
 		t.Fatalf("Provision failed: %v", err)
 	}
-	if err := p.Start(ctx, "ext.nas.blackhole"); err != nil {
+	if err := p.Start(ctx, "rw.qtopie.cosmos.blackhole"); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer func() {
-		if err := p.Stop(ctx, "ext.nas.blackhole"); err != nil {
+		if err := p.Stop(ctx, "rw.qtopie.cosmos.blackhole"); err != nil {
 			t.Fatalf("Stop failed: %v", err)
 		}
 	}()
 
-	epRaw, err := p.Dispatch(ctx, "ext.nas.blackhole", "get_nas_endpoints", nil)
+	epRaw, err := p.Dispatch(ctx, "rw.qtopie.cosmos.blackhole", "get_nas_endpoints", nil)
 	if err != nil {
 		t.Fatalf("Dispatch get_nas_endpoints failed: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestBlackholeSidecarLifecycle(t *testing.T) {
 		t.Fatalf("expected webdav in endpoints: %v", ep)
 	}
 
-	pingRaw, err := p.Dispatch(ctx, "ext.nas.blackhole", "ping", nil)
+	pingRaw, err := p.Dispatch(ctx, "rw.qtopie.cosmos.blackhole", "ping", nil)
 	if err != nil {
 		t.Fatalf("Dispatch ping failed: %v", err)
 	}
@@ -71,7 +71,52 @@ func TestBlackholeSidecarLifecycle(t *testing.T) {
 		t.Fatalf("unexpected ping response: %s err=%v", string(pingRaw), err)
 	}
 
-	if _, err := p.Dispatch(ctx, "ext.nas.blackhole", "unknown_op", nil); err == nil {
+	if _, err := p.Dispatch(ctx, "rw.qtopie.cosmos.blackhole", "unknown_op", nil); err == nil {
 		t.Fatal("expected error for unknown operation")
+	}
+}
+
+func TestBlackholeSidecarPlugin_LoadsPasswordFromSecretStore(t *testing.T) {
+	ctx := context.Background()
+	secrets := map[string]string{
+		"c:blackhole_user":     "cluster-admin",
+		"c:blackhole_password": "cluster-secret-password",
+	}
+	p := &blackholeSidecarPlugin{
+		secretFetcher: func(_ context.Context, key string) (string, bool) {
+			v, ok := secrets[key]
+			return v, ok
+		},
+	}
+
+	// 1. Loads from SecretStore when not explicitly provided in configJSON
+	if err := p.Provision(ctx, "rw.qtopie.cosmos.blackhole", nil); err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	if p.cfg.Username != "cluster-admin" || p.cfg.Password != "cluster-secret-password" {
+		t.Fatalf("expected credentials from SecretStore, got user=%q pass=%q", p.cfg.Username, p.cfg.Password)
+	}
+
+	// 2. Explicit configJSON overrides SecretStore
+	overrideJSON, _ := json.Marshal(map[string]interface{}{
+		"username": "override-user",
+		"password": "override-password",
+	})
+	if err := p.Provision(ctx, "rw.qtopie.cosmos.blackhole", overrideJSON); err != nil {
+		t.Fatalf("Provision override failed: %v", err)
+	}
+	if p.cfg.Username != "override-user" || p.cfg.Password != "override-password" {
+		t.Fatalf("expected explicit override credentials, got user=%q pass=%q", p.cfg.Username, p.cfg.Password)
+	}
+
+	// 3. Missing SecretStore entries fall back cleanly without error
+	pEmpty := &blackholeSidecarPlugin{
+		secretFetcher: func(_ context.Context, _ string) (string, bool) { return "", false },
+	}
+	if err := pEmpty.Provision(ctx, "rw.qtopie.cosmos.blackhole", nil); err != nil {
+		t.Fatalf("Provision with empty SecretStore failed: %v", err)
+	}
+	if pEmpty.cfg.Username == "" || pEmpty.cfg.Password == "" {
+		t.Fatalf("expected default fallback credentials, got user=%q pass=%q", pEmpty.cfg.Username, pEmpty.cfg.Password)
 	}
 }
