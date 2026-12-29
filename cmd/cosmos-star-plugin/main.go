@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -116,6 +117,24 @@ func (p *blackholeSidecarPlugin) Version() string {
 	return "1.0.0"
 }
 
+var executablePath = os.Executable
+
+func loadLocalSidecarConfig() (json.RawMessage, error) {
+	exe, err := executablePath()
+	if err != nil {
+		return nil, fmt.Errorf("resolve executable path: %w", err)
+	}
+	cfgPath := filepath.Join(filepath.Dir(exe), "config.json")
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read local sidecar config %q: %w", cfgPath, err)
+	}
+	return json.RawMessage(data), nil
+}
+
 func (p *blackholeSidecarPlugin) Provision(ctx context.Context, _ string, configJSON json.RawMessage) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -124,7 +143,24 @@ func (p *blackholeSidecarPlugin) Provision(ctx context.Context, _ string, config
 	enableMDNS := true
 	var explicitUser, explicitPass bool
 
-	if len(configJSON) > 0 && string(configJSON) != "null" {
+	trimmed := strings.TrimSpace(string(configJSON))
+	cfgSource := "host"
+	if trimmed == "" || trimmed == "null" {
+		localData, err := loadLocalSidecarConfig()
+		if err != nil {
+			return err
+		}
+		if len(localData) > 0 {
+			configJSON = localData
+			trimmed = strings.TrimSpace(string(configJSON))
+			cfgSource = "local_file"
+		} else {
+			cfgSource = "defaults"
+		}
+	}
+	slog.InfoContext(ctx, "[Blackhole-Sidecar] loading configuration", "source", cfgSource)
+
+	if trimmed != "" && trimmed != "null" {
 		var sc sidecarConfig
 		if err := json.Unmarshal(configJSON, &sc); err != nil {
 			return fmt.Errorf("invalid blackhole sidecar config: %w", err)

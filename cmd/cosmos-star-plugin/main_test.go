@@ -3,9 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 func getFreePort(t *testing.T) string {
@@ -119,4 +124,121 @@ func TestBlackholeSidecarPlugin_LoadsPasswordFromSecretStore(t *testing.T) {
 	if pEmpty.cfg.Username == "" || pEmpty.cfg.Password == "" {
 		t.Fatalf("expected default fallback credentials, got user=%q pass=%q", pEmpty.cfg.Username, pEmpty.cfg.Password)
 	}
+}
+
+func TestBlackholeSidecarPlugin_LocalConfigFallback(t *testing.T) {
+	origExe := executablePath
+	t.Cleanup(func() { executablePath = origExe })
+
+	ctx := context.Background()
+	noopSecret := func(_ context.Context, _ string) (string, bool) { return "", false }
+
+	t.Run("empty host config loads local config.json and serves public dir", func(t *testing.T) {
+		binDir := t.TempDir()
+		shareDir := t.TempDir()
+		pubDir := filepath.Join(shareDir, "public")
+		if err := os.MkdirAll(pubDir, 0755); err != nil {
+			t.Fatalf("mkdir public: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pubDir, "hello.txt"), []byte("from-local-cfg"), 0644); err != nil {
+			t.Fatalf("write hello.txt: %v", err)
+		}
+		port := getFreePort(t)
+		localCfg, _ := json.Marshal(map[string]any{
+			"share_dir":   shareDir,
+			"port":        port,
+			"enable_smb":  false,
+			"enable_nfs":  false,
+			"enable_mdns": false,
+		})
+		if err := os.WriteFile(filepath.Join(binDir, "config.json"), localCfg, 0644); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		executablePath = func() (string, error) {
+			return filepath.Join(binDir, "blackhole-plugin"), nil
+		}
+
+		p := &blackholeSidecarPlugin{secretFetcher: noopSecret}
+		if err := p.Provision(ctx, "rw.qtopie.cosmos.blackhole", nil); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+		if p.cfg.ShareDir != shareDir || p.cfg.PublicDir != pubDir {
+			t.Fatalf("unexpected dirs: share=%q public=%q, want share=%q public=%q", p.cfg.ShareDir, p.cfg.PublicDir, shareDir, pubDir)
+		}
+		if err := p.Start(ctx, "rw.qtopie.cosmos.blackhole"); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		t.Cleanup(func() { _ = p.Stop(ctx, "rw.qtopie.cosmos.blackhole") })
+
+		var resp *http.Response
+		var err error
+		for i := 0; i < 20; i++ {
+			resp, err = http.Get("http://127.0.0.1:" + port + "/public/hello.txt")
+			if err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err != nil {
+			t.Fatalf("GET /public/hello.txt failed: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(body) != "from-local-cfg" {
+			t.Fatalf("GET /public/hello.txt = %d %q, want 200 %q", resp.StatusCode, string(body), "from-local-cfg")
+		}
+	})
+
+	t.Run("host config overrides local config.json", func(t *testing.T) {
+		binDir := t.TempDir()
+		localShare := t.TempDir()
+		hostShare := t.TempDir()
+		localCfg, _ := json.Marshal(map[string]any{"share_dir": localShare})
+		if err := os.WriteFile(filepath.Join(binDir, "config.json"), localCfg, 0644); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		executablePath = func() (string, error) {
+			return filepath.Join(binDir, "blackhole-plugin"), nil
+		}
+
+		hostCfg, _ := json.Marshal(map[string]any{"share_dir": hostShare})
+		p := &blackholeSidecarPlugin{secretFetcher: noopSecret}
+		if err := p.Provision(ctx, "rw.qtopie.cosmos.blackhole", hostCfg); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+		if p.cfg.ShareDir != hostShare {
+			t.Fatalf("ShareDir = %q, want host override %q", p.cfg.ShareDir, hostShare)
+		}
+	})
+
+	t.Run("missing local config.json keeps defaults", func(t *testing.T) {
+		binDir := t.TempDir()
+		executablePath = func() (string, error) {
+			return filepath.Join(binDir, "blackhole-plugin"), nil
+		}
+		t.Setenv("BLACKHOLE_SHARE_DIR", "")
+
+		p := &blackholeSidecarPlugin{secretFetcher: noopSecret}
+		if err := p.Provision(ctx, "rw.qtopie.cosmos.blackhole", nil); err != nil {
+			t.Fatalf("Provision failed: %v", err)
+		}
+		if p.cfg.ShareDir != "./nas_share" {
+			t.Fatalf("ShareDir = %q, want default ./nas_share", p.cfg.ShareDir)
+		}
+	})
+
+	t.Run("invalid local config.json returns error", func(t *testing.T) {
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "config.json"), []byte("{not-json"), 0644); err != nil {
+			t.Fatalf("write invalid config.json: %v", err)
+		}
+		executablePath = func() (string, error) {
+			return filepath.Join(binDir, "blackhole-plugin"), nil
+		}
+
+		p := &blackholeSidecarPlugin{secretFetcher: noopSecret}
+		if err := p.Provision(ctx, "rw.qtopie.cosmos.blackhole", nil); err == nil {
+			t.Fatal("expected error for invalid local config.json")
+		}
+	})
 }
