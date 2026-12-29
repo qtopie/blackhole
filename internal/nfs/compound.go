@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -1365,9 +1364,7 @@ func (h *NFSHandler) encodeAttributes(w *XDRWriter, reqBm []uint32, fi os.FileIn
 		size = uint64(fi.Size())
 		modTime = fi.ModTime()
 		mode = uint32(fi.Mode().Perm())
-		if stat, ok := fi.Sys().(*syscall.Stat_t); ok {
-			ino = stat.Ino
-		}
+		ino = fileInode(fi)
 	}
 
 	// First, serialize attribute values into temporary buffer in canonical order

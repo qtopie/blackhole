@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 )
 
 const (
@@ -69,9 +68,7 @@ func (hm *HandleManager) GetOrCreateFH(relPath string) []byte {
 	absPath := filepath.Join(hm.rootDir, cleanRel)
 	var ino uint64
 	if fi, err := os.Lstat(absPath); err == nil {
-		if stat, ok := fi.Sys().(*syscall.Stat_t); ok {
-			ino = stat.Ino
-		}
+		ino = fileInode(fi)
 	}
 	binary.BigEndian.PutUint64(fh[4:12], ino)
 
